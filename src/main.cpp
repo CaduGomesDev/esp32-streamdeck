@@ -546,13 +546,53 @@ void drawTile(int x, int y, int w, int h, VolIcon icon, const char *label, bool 
     drawCaptionText(x + w / 2, top, label, col);
 }
 
-// Pagina 2: grade fixa 3x2 de cards do sistema; o VOLUME fica na 1a casa.
-const int CARD_W = (480 - 2 * MARGIN - 2 * GAP) / 3;
-const int CARD_H = (320 - 2 * MARGIN - GAP) / 2;
+// Pagina 2: cards do sistema no mesmo tamanho dos botoes da pagina 1 (btnW x
+// btnH, calculados em layoutButtons); o VOLUME fica na 1a casa.
 const int VOLUME_CARD_X = MARGIN, VOLUME_CARD_Y = MARGIN;
+#define CARD_W btnW
+#define CARD_H btnH
+
+int volumeCardIconTop() { return VOLUME_CARD_Y + (CARD_H - STACK_H) / 2 - 2; }
 
 void drawVolumeCard(bool pressed) {
     drawTile(VOLUME_CARD_X, VOLUME_CARD_Y, CARD_W, CARD_H, VolIcon::WAVES, "Volume", pressed);
+}
+
+// Quadro da animacao do card de volume: as ondas do alto-falante acendem uma
+// a uma (de dentro pra fora) e somem, como som saindo. Repoe so a faixa do
+// desenho (a barra e o nome, mais embaixo, nao mudam).
+void drawVolumeCardAnimFrame(unsigned long now) {
+    Arduino_Canvas *cv = display.getCanvas();
+    const int cx = VOLUME_CARD_X + CARD_W / 2;
+    const int top = volumeCardIconTop();
+    const int x0 = cx - 32, y0 = top, w = 64, h = 42;
+
+    uint16_t *buf = hasBackground() ? (uint16_t *)ps_malloc((size_t)w * h * sizeof(uint16_t)) : nullptr;
+    if (buf) {
+        const uint16_t *bg = Background::pixels();
+        const uint8_t alpha = (uint8_t)(deckConfig.boxOpacity * 255 / 100);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) buf[y * w + x] = blend565(bg[(y0 + y) * BG_WIDTH + x0 + x], BLACK, alpha);
+        }
+        cv->draw16bitRGBBitmap(x0, y0, buf, w, h);
+        free(buf);
+    } else {
+        cv->fillRect(x0, y0, w, h, TILE_SOLID);
+    }
+
+    const uint16_t bgCol = hasBackground() ? BLACK : TILE_SOLID;
+    const int cy = top + 17, sx = cx - 4;
+    drawSpeaker(cv, sx, cy, WHITE);
+
+    // Ciclo de 1,2s: cada onda acende em sequencia e apaga suave.
+    const unsigned long CYCLE = 1200;
+    const int radii[3] = {8, 14, 20};
+    for (int k = 0; k < 3; k++) {
+        long ph = (long)((now + CYCLE - k * 200) % CYCLE); // onda k atrasa 200ms
+        float m = ph < 700 ? sinf(PI * ph / 700.0f) : 0.0f; // 0 -> 1 -> 0
+        uint8_t a = (uint8_t)(60 + 195 * m);
+        cv->fillArc(sx + 2, cy, radii[k], radii[k] + 2, -45, 45, blend565(bgCol, WHITE, a));
+    }
 }
 
 // Tela de volume: cabecalho com voltar + titulo e 4 cards em 2x2.
@@ -1116,8 +1156,9 @@ void loop() {
     bool touched = touch.read(p);
 
     // Anima os icones (Claude, Health, Avisos, Voltar) enquanto nao ha toque no grid
-    if (!touched && pressedIndex == -1 && animCount > 0 && millis() - animDrawnAt >= ANIM_FRAME_MS) {
+    if (!touched && pressedIndex == -1 && (animCount > 0 || gridPage == 1) && millis() - animDrawnAt >= ANIM_FRAME_MS) {
         for (int k = 0; k < animCount; k++) drawAnimFrame(animButtons[k]);
+        if (gridPage == 1) drawVolumeCardAnimFrame(millis());
         display.flush();
         animDrawnAt = millis();
     }
