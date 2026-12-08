@@ -152,6 +152,79 @@ function Get-UsagePayload {
 }
 
 # ---------------------------------------------------------------------
+# mudo do microfone (card "Mutar mic" da tela de volume)
+# Nao existe tecla de midia padrao pra isso: a placa manda
+# {"event":"mic_toggle"} e aqui alternamos o mudo do microfone padrao do
+# Windows pela Core Audio API (o de "console" e o de "comunicacoes", que
+# costumam ser o mesmo; os dois ficam no mesmo estado).
+# ---------------------------------------------------------------------
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace DeckAudio {
+    [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioEndpointVolume {
+        int RegisterControlChangeNotify(IntPtr p);
+        int UnregisterControlChangeNotify(IntPtr p);
+        int GetChannelCount(out uint c);
+        int SetMasterVolumeLevel(float l, ref Guid g);
+        int SetMasterVolumeLevelScalar(float l, ref Guid g);
+        int GetMasterVolumeLevel(out float l);
+        int GetMasterVolumeLevelScalar(out float l);
+        int SetChannelVolumeLevel(uint n, float l, ref Guid g);
+        int SetChannelVolumeLevelScalar(uint n, float l, ref Guid g);
+        int GetChannelVolumeLevel(uint n, out float l);
+        int GetChannelVolumeLevelScalar(uint n, out float l);
+        int SetMute([MarshalAs(UnmanagedType.Bool)] bool m, ref Guid g);
+        int GetMute([MarshalAs(UnmanagedType.Bool)] out bool m);
+    }
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDevice {
+        int Activate(ref Guid iid, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o);
+    }
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceEnumerator {
+        int EnumAudioEndpoints(int flow, int mask, out IntPtr devices);
+        int GetDefaultAudioEndpoint(int flow, int role, out IMMDevice dev);
+    }
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+    class MMDeviceEnumerator { }
+
+    public static class Mic {
+        static IAudioEndpointVolume Get(int role) {
+            var en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+            IMMDevice dev;
+            Marshal.ThrowExceptionForHR(en.GetDefaultAudioEndpoint(1, role, out dev)); // 1 = eCapture
+            Guid iid = typeof(IAudioEndpointVolume).GUID;
+            object o;
+            Marshal.ThrowExceptionForHR(dev.Activate(ref iid, 23, IntPtr.Zero, out o)); // CLSCTX_ALL
+            return (IAudioEndpointVolume)o;
+        }
+        // Alterna o mudo; retorna true se ficou mudo.
+        public static bool Toggle() {
+            var console = Get(0);
+            bool muted;
+            Marshal.ThrowExceptionForHR(console.GetMute(out muted));
+            Guid ctx = Guid.Empty;
+            console.SetMute(!muted, ref ctx);
+            try { Get(2).SetMute(!muted, ref ctx); } catch { } // eCommunications
+            return !muted;
+        }
+    }
+}
+'@
+
+function Switch-MicMute {
+    try {
+        $muted = [DeckAudio.Mic]::Toggle()
+        Write-Host "bridge: microfone $(if ($muted) { 'MUDO' } else { 'ligado' })"
+    } catch {
+        Write-Host "bridge: nao consegui alternar o microfone - $($_.Exception.Message)"
+    }
+}
+
+# ---------------------------------------------------------------------
 # notificacoes do Windows (desativado com -NoNotify)
 # ---------------------------------------------------------------------
 
@@ -264,6 +337,8 @@ while ($true) {
                     $sp.WriteLine((Get-StatusPayload))
                 } elseif ($line -match 'usage_request' -and -not $NoUsage) {
                     $sp.WriteLine((Get-UsagePayload))
+                } elseif ($line -match 'mic_toggle') {
+                    Switch-MicMute
                 }
             } catch [TimeoutException] { }
 

@@ -54,7 +54,17 @@ int pressedIndex = -1;
 const uint8_t RELEASE_DEBOUNCE_READS = 2;
 uint8_t releaseStreak = 0;
 
-enum class Mode { BUTTONS, SCREENSAVER, STATUS, USAGE, NOTIFICATION };
+enum class Mode { BUTTONS, SCREENSAVER, STATUS, USAGE, NOTIFICATION, VOLUME };
+
+// A tela principal tem paginas: a 0 e a grade configuravel; a 1 traz os cards
+// fixos do sistema (por enquanto so o VOLUME). Arrastar o dedo pro lado troca.
+const int GRID_PAGES = 2;
+const int SWIPE_CANCEL_PX = 20; // andou isso de lado: deixa de ser toque e vira arrasto
+const int SWIPE_PX = 60;        // arrasto minimo pra trocar de pagina
+const int VOLUME_CARD = 100;    // "indice" do card de volume no hit test da grade
+int gridPage = 0;
+bool gridDown = false, gridSwiped = false;
+int gridStartX = 0, gridLastX = 0;
 Mode mode = Mode::BUTTONS;
 unsigned long lastActivityMs = 0;
 
@@ -156,19 +166,15 @@ int iconTopFor(int i) {
     return isCaptioned(i) ? btnY[i] + (btnH - STACK_H) / 2 - 2 : btnY[i] + (btnH - Icon::SIZE) / 2;
 }
 
-void drawCaption(int i, bool pressed) {
+// Barra fina + nome em maiusculas (fonte bold), centralizados em cx, abaixo do
+// desenho que comeca em `top`.
+void drawCaptionText(int cx, int top, const char *text, uint16_t col) {
     Arduino_Canvas *canvas = display.getCanvas();
-    const uint16_t col = pressed ? BLACK : WHITE;
-    const int cx = btnX[i] + btnW / 2;
-    const int top = iconTopFor(i);
-
     canvas->fillRect(cx - 18, top + 44, 36, 2, col);
 
-    char label[16];
+    char label[24];
     size_t n = 0;
-    for (; deckConfig.buttons[i].label[n] && n < sizeof(label) - 1; n++) {
-        label[n] = (char)toupper((unsigned char)deckConfig.buttons[i].label[n]);
-    }
+    for (; text[n] && n < sizeof(label) - 1; n++) label[n] = (char)toupper((unsigned char)text[n]);
     label[n] = '\0';
 
     canvas->setFont(&FreeSansBold10pt7b);
@@ -180,6 +186,10 @@ void drawCaption(int i, bool pressed) {
     canvas->setCursor(cx - tw / 2 - tx, top + 57 - ty); // ty < 0: topo das maiusculas acima da linha de base
     canvas->print(label);
     canvas->setFont();
+}
+
+void drawCaption(int i, bool pressed) {
+    drawCaptionText(btnX[i] + btnW / 2, iconTopFor(i), deckConfig.buttons[i].label, pressed ? BLACK : WHITE);
 }
 
 // Botao com imagem de fundo: a caixa e uma cor translucida (boxOpacity)
@@ -448,6 +458,155 @@ void drawAnimFrame(int i) {
     drawAnimIcon(i, false, millis());
 }
 
+// ---------------------------------------------------------------------
+// Cards do sistema (pagina 2 da grade) e tela de volume
+// ---------------------------------------------------------------------
+
+const uint16_t TILE_SOLID = 0x2104; // caixa sem imagem de fundo: cinza bem escuro
+
+// Caixa de vidro (sobre a foto de fundo) ou opaca (sem fundo), com borda.
+void drawGlassBox(int x0, int y0, int w, int h, bool pressed) {
+    Arduino_Canvas *canvas = display.getCanvas();
+    const int r = 12;
+    uint16_t *buf = hasBackground() ? (uint16_t *)ps_malloc((size_t)w * h * sizeof(uint16_t)) : nullptr;
+    if (buf) {
+        const uint16_t *bg = Background::pixels();
+        uint16_t color = pressed ? WHITE : BLACK;
+        uint8_t alpha = pressed ? 235 : (uint8_t)(deckConfig.boxOpacity * 255 / 100);
+        for (int y = 0; y < h; y++) {
+            int dy2 = y < r ? 2 * (r - y) - 1 : (y >= h - r ? 2 * (y - (h - r)) + 1 : 0);
+            for (int x = 0; x < w; x++) {
+                int dx2 = x < r ? 2 * (r - x) - 1 : (x >= w - r ? 2 * (x - (w - r)) + 1 : 0);
+                uint16_t photo = bg[(y0 + y) * BG_WIDTH + x0 + x];
+                buf[y * w + x] = dx2 * dx2 + dy2 * dy2 <= 4 * r * r ? blend565(photo, color, alpha) : photo;
+            }
+        }
+        canvas->draw16bitRGBBitmap(x0, y0, buf, w, h);
+        free(buf);
+    } else {
+        canvas->fillRoundRect(x0, y0, w, h, r, pressed ? WHITE : TILE_SOLID);
+    }
+    canvas->drawRoundRect(x0, y0, w, h, r, BORDER_GRAY);
+}
+
+// Alto-falante com o centro do cone em (cx, cy); ocupa de cx-16 a cx+2.
+void drawSpeaker(Arduino_Canvas *cv, int cx, int cy, uint16_t col) {
+    cv->fillRect(cx - 16, cy - 6, 8, 12, col);
+    cv->fillTriangle(cx - 8, cy - 6, cx + 2, cy - 14, cx + 2, cy + 14, col);
+    cv->fillTriangle(cx - 8, cy - 6, cx + 2, cy + 14, cx - 8, cy + 6, col);
+}
+
+void drawThickLine(Arduino_Canvas *cv, int x0, int y0, int x1, int y1, uint16_t col) {
+    for (int d = -1; d <= 1; d++) {
+        cv->drawLine(x0 + d, y0, x1 + d, y1, col);
+        cv->drawLine(x0, y0 + d, x1, y1 + d, col);
+    }
+}
+
+enum class VolIcon { WAVES, MINUS, PLUS, MUTE, MIC_OFF };
+
+// Desenho de 30px de altura com o topo em `top` (mesmo espaco dos icones da grade).
+void drawVolIcon(VolIcon kind, int cx, int top, uint16_t col) {
+    Arduino_Canvas *cv = display.getCanvas();
+    const int cy = top + 17;
+    if (kind == VolIcon::MIC_OFF) {
+        cv->fillRoundRect(cx - 6, cy - 15, 12, 20, 6, col);  // capsula
+        cv->fillArc(cx, cy - 3, 10, 12, 0, 180, col);        // suporte em U
+        cv->fillRect(cx - 1, cy + 9, 3, 6, col);             // haste
+        cv->fillRect(cx - 7, cy + 14, 15, 3, col);           // base
+        drawThickLine(cv, cx - 14, cy - 15, cx + 14, cy + 16, col);
+        return;
+    }
+    const int sx = cx - 4; // alto-falante um pouco pra esquerda, simbolo a direita
+    drawSpeaker(cv, sx, cy, col);
+    switch (kind) {
+        case VolIcon::WAVES:
+            cv->fillArc(sx + 2, cy, 8, 10, -45, 45, col);
+            cv->fillArc(sx + 2, cy, 14, 16, -45, 45, col);
+            break;
+        case VolIcon::MINUS: cv->fillRect(sx + 8, cy - 1, 13, 3, col); break;
+        case VolIcon::PLUS:
+            cv->fillRect(sx + 8, cy - 1, 13, 3, col);
+            cv->fillRect(sx + 13, cy - 6, 3, 13, col);
+            break;
+        case VolIcon::MUTE:
+            drawThickLine(cv, sx + 8, cy - 6, sx + 20, cy + 6, col);
+            drawThickLine(cv, sx + 8, cy + 6, sx + 20, cy - 6, col);
+            break;
+        default: break;
+    }
+}
+
+// Card com icone + nome, no mesmo estilo dos botoes de sistema da grade.
+void drawTile(int x, int y, int w, int h, VolIcon icon, const char *label, bool pressed) {
+    drawGlassBox(x, y, w, h, pressed);
+    const uint16_t col = pressed ? BLACK : WHITE;
+    const int top = y + (h - STACK_H) / 2 - 2;
+    drawVolIcon(icon, x + w / 2, top, col);
+    drawCaptionText(x + w / 2, top, label, col);
+}
+
+// Pagina 2: grade fixa 3x2 de cards do sistema; o VOLUME fica na 1a casa.
+const int CARD_W = (480 - 2 * MARGIN - 2 * GAP) / 3;
+const int CARD_H = (320 - 2 * MARGIN - GAP) / 2;
+const int VOLUME_CARD_X = MARGIN, VOLUME_CARD_Y = MARGIN;
+
+void drawVolumeCard(bool pressed) {
+    drawTile(VOLUME_CARD_X, VOLUME_CARD_Y, CARD_W, CARD_H, VolIcon::WAVES, "Volume", pressed);
+}
+
+// Tela de volume: cabecalho com voltar + titulo e 4 cards em 2x2.
+const int VOL_HEADER_H = 46;
+const int VOL_BACK = 4; // "indice" do voltar no hit test da tela
+const int VOL_TILE_W = (480 - 2 * MARGIN - GAP) / 2;
+const int VOL_TILE_H = (320 - VOL_HEADER_H - MARGIN - GAP) / 2;
+const VolIcon kVolIcons[4] = {VolIcon::MINUS, VolIcon::PLUS, VolIcon::MIC_OFF, VolIcon::MUTE};
+const char *const kVolLabels[4] = {"Diminuir", "Aumentar", "Mutar mic", "Mutar audio"};
+
+int volTileX(int k) { return MARGIN + (k % 2) * (VOL_TILE_W + GAP); }
+int volTileY(int k) { return VOL_HEADER_H + (k / 2) * (VOL_TILE_H + GAP); }
+
+void drawVolumeScreen(int pressed) {
+    Arduino_Canvas *cv = display.getCanvas();
+    if (hasBackground()) {
+        cv->draw16bitRGBBitmap(0, 0, (uint16_t *)Background::pixels(), BG_WIDTH, BG_HEIGHT);
+    } else {
+        cv->fillScreen(BLACK);
+    }
+    drawChevron(cv, 16, VOL_HEADER_H / 2, 10, 4, pressed == VOL_BACK ? BORDER_GRAY : WHITE);
+
+    cv->setFont(&FreeSansBold10pt7b);
+    cv->setTextSize(1);
+    cv->setTextColor(WHITE);
+    int16_t tx, ty;
+    uint16_t tw, th;
+    cv->getTextBounds("VOLUME", 0, 0, &tx, &ty, &tw, &th);
+    cv->setCursor(240 - tw / 2 - tx, VOL_HEADER_H / 2 - th / 2 - ty);
+    cv->print("VOLUME");
+    cv->setFont();
+
+    for (int k = 0; k < 4; k++) {
+        drawTile(volTileX(k), volTileY(k), VOL_TILE_W, VOL_TILE_H, kVolIcons[k], kVolLabels[k], pressed == k);
+    }
+    display.flush();
+}
+
+int volumeHit(int x, int y) {
+    if (y < VOL_HEADER_H) return x < 80 ? VOL_BACK : -1;
+    for (int k = 0; k < 4; k++) {
+        if (x >= volTileX(k) && x < volTileX(k) + VOL_TILE_W && y >= volTileY(k) && y < volTileY(k) + VOL_TILE_H) return k;
+    }
+    return -1;
+}
+
+void drawPageDots() {
+    Arduino_Canvas *cv = display.getCanvas();
+    const int gap = 12, x0 = 240 - (GRID_PAGES - 1) * gap / 2, y = 320 - 5;
+    for (int k = 0; k < GRID_PAGES; k++) {
+        cv->fillCircle(x0 + k * gap, y, 2, k == gridPage ? WHITE : BORDER_GRAY);
+    }
+}
+
 void drawAllButtons() {
     if (hasBackground()) {
         display.getCanvas()->draw16bitRGBBitmap(0, 0, (uint16_t *)Background::pixels(), BG_WIDTH, BG_HEIGHT);
@@ -455,14 +614,41 @@ void drawAllButtons() {
         display.getCanvas()->fillScreen(BLACK);
     }
     layoutButtons();
-    for (int i = 0; i < deckConfig.buttonCount; i++) {
-        drawButton(i, false);
-    }
     animCount = 0;
-    for (int i = 0; i < deckConfig.buttonCount; i++) {
-        if (animKind(i) != AnimIcon::NONE) animButtons[animCount++] = i;
+    gridDown = false;
+    if (gridPage == 0) {
+        for (int i = 0; i < deckConfig.buttonCount; i++) {
+            drawButton(i, false, false);
+        }
+        for (int i = 0; i < deckConfig.buttonCount; i++) {
+            if (animKind(i) != AnimIcon::NONE) animButtons[animCount++] = i;
+        }
+    } else {
+        drawVolumeCard(false);
     }
+    drawPageDots();
+    display.flush();
     animDrawnAt = 0; // desenha o primeiro quadro na proxima volta do loop
+}
+
+// Item da grade na pagina atual: botao configurado ou card do sistema.
+void drawGridItem(int idx, bool pressed) {
+    if (idx == VOLUME_CARD) {
+        drawVolumeCard(pressed);
+        display.flush();
+    } else {
+        drawButton(idx, pressed);
+    }
+}
+
+int hitTestButton(int x, int y);
+
+int hitTestGrid(int x, int y) {
+    if (gridPage == 0) return hitTestButton(x, y);
+    if (x >= VOLUME_CARD_X && x < VOLUME_CARD_X + CARD_W && y >= VOLUME_CARD_Y && y < VOLUME_CARD_Y + CARD_H) {
+        return VOLUME_CARD;
+    }
+    return -1;
 }
 
 int hitTestButton(int x, int y) {
@@ -575,6 +761,47 @@ void enterUsage() {
 void exitUsage() {
     mode = Mode::BUTTONS;
     usageTouching = false;
+    drawAllButtons();
+}
+
+// Tela de volume: diminuir/aumentar repetem enquanto o dedo fica no card;
+// mutar audio e tecla de midia; mutar mic nao tem tecla de midia padrao, entao
+// pede pra ponte no PC (tools/bridge.ps1) alternar o mudo do microfone padrao.
+const unsigned long VOL_REPEAT_DELAY_MS = 400;
+const unsigned long VOL_REPEAT_MS = 120;
+int volPressed = -1;
+bool volDown = false;
+uint8_t volIdleReads = 0, volReleaseStreak = 0;
+unsigned long volRepeatAt = 0;
+
+void sendConsumer(uint16_t usage) {
+    ConsumerControl.press(usage);
+    delay(15);
+    ConsumerControl.release();
+}
+
+void runVolumeAction(int k) {
+    switch (k) {
+        case 0: sendConsumer(CONSUMER_CONTROL_VOLUME_DECREMENT); break;
+        case 1: sendConsumer(CONSUMER_CONTROL_VOLUME_INCREMENT); break;
+        case 2: Serial.println("{\"event\":\"mic_toggle\"}"); break;
+        case 3: sendConsumer(CONSUMER_CONTROL_MUTE); break;
+        default: break;
+    }
+}
+
+void enterVolume() {
+    mode = Mode::VOLUME;
+    volPressed = -1;
+    volDown = false;
+    volIdleReads = 0;
+    volReleaseStreak = 0;
+    lastActivityMs = millis();
+    drawVolumeScreen(-1);
+}
+
+void exitVolume() {
+    mode = Mode::BUTTONS;
     drawAllButtons();
 }
 
@@ -699,6 +926,7 @@ void exitNotificationScreen(bool touchedNow) {
         case Mode::SCREENSAVER: enterScreensaver(); break;
         case Mode::STATUS: enterStatus(); break;
         case Mode::USAGE: enterUsage(); break;
+        case Mode::VOLUME: enterVolume(); break;
         default: break;
     }
     if (mode == Mode::BUTTONS) drawAllButtons();
@@ -846,6 +1074,44 @@ void loop() {
         return;
     }
 
+    if (mode == Mode::VOLUME) {
+        TouchPoint vp;
+        bool touchedNow = touch.read(vp);
+        if (!touchedNow && volIdleReads < RELEASE_DEBOUNCE_READS) volIdleReads++;
+        if (volIdleReads >= RELEASE_DEBOUNCE_READS) { // ignora o resto do toque que abriu a tela
+            if (touchedNow) {
+                lastActivityMs = millis();
+                volReleaseStreak = 0;
+                if (!volDown) {
+                    volDown = true;
+                    volPressed = volumeHit(vp.x, vp.y);
+                    if (volPressed >= 0) drawVolumeScreen(volPressed);
+                    if (volPressed == 0 || volPressed == 1) { // volume reage ja no toque
+                        runVolumeAction(volPressed);
+                        volRepeatAt = millis() + VOL_REPEAT_DELAY_MS;
+                    }
+                } else if ((volPressed == 0 || volPressed == 1) && millis() >= volRepeatAt) {
+                    runVolumeAction(volPressed);
+                    volRepeatAt = millis() + VOL_REPEAT_MS;
+                }
+            } else if (volDown && ++volReleaseStreak >= RELEASE_DEBOUNCE_READS) {
+                volDown = false;
+                volReleaseStreak = 0;
+                int k = volPressed;
+                volPressed = -1;
+                if (k == VOL_BACK) {
+                    exitVolume();
+                    return;
+                }
+                if (k >= 0) drawVolumeScreen(-1);
+                if (k == 2 || k == 3) runVolumeAction(k);
+            }
+        }
+        if (millis() - lastActivityMs > deckConfig.idleTimeoutMs) enterScreensaver();
+        delay(10);
+        return;
+    }
+
     TouchPoint p;
     bool touched = touch.read(p);
 
@@ -856,20 +1122,50 @@ void loop() {
         animDrawnAt = millis();
     }
 
+    // Toque normal aperta o botao; arrastar de lado cancela o aperto e, ao
+    // soltar, troca de pagina se andou o bastante.
     if (touched) {
         lastActivityMs = millis();
         releaseStreak = 0; // toque confirmado nesse ciclo, cancela soltura pendente
-        int idx = hitTestButton(p.x, p.y);
-        if (pressedIndex == -1 && idx >= 0) {
-            pressedIndex = idx;
-            drawButton(pressedIndex, true);
+        if (!gridDown) {
+            gridDown = true;
+            gridSwiped = false;
+            gridStartX = p.x;
+        } else if (!gridSwiped && abs(p.x - gridStartX) > SWIPE_CANCEL_PX) {
+            gridSwiped = true;
+            if (pressedIndex != -1) {
+                int idx = pressedIndex;
+                pressedIndex = -1;
+                drawGridItem(idx, false);
+            }
         }
-    } else if (pressedIndex != -1 && ++releaseStreak >= RELEASE_DEBOUNCE_READS) {
-        int idx = pressedIndex;
-        pressedIndex = -1;
+        gridLastX = p.x;
+        if (!gridSwiped && pressedIndex == -1) {
+            int idx = hitTestGrid(p.x, p.y);
+            if (idx >= 0) {
+                pressedIndex = idx;
+                drawGridItem(pressedIndex, true);
+            }
+        }
+    } else if (gridDown && ++releaseStreak >= RELEASE_DEBOUNCE_READS) {
+        gridDown = false;
         releaseStreak = 0;
-        drawButton(idx, false);
-        triggerAction(idx);
+        if (gridSwiped) {
+            int dx = gridLastX - gridStartX;
+            int page = gridPage;
+            if (dx < -SWIPE_PX && page < GRID_PAGES - 1) page++;
+            else if (dx > SWIPE_PX && page > 0) page--;
+            if (page != gridPage) {
+                gridPage = page;
+                drawAllButtons();
+            }
+        } else if (pressedIndex != -1) {
+            int idx = pressedIndex;
+            pressedIndex = -1;
+            drawGridItem(idx, false);
+            if (idx == VOLUME_CARD) enterVolume();
+            else triggerAction(idx);
+        }
     }
 
     if (millis() - lastActivityMs > deckConfig.idleTimeoutMs) {
