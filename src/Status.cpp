@@ -318,8 +318,8 @@ void drawHeader(Arduino_Canvas *cv) {
     line2(cv, 16, 20, 24, 28, back);
 
     drawLogo(cv, 30, 8);
-    text(cv, 58, 13, 2, C_BRIGHT, "HEALTH SERVER");
-    text(cv, 58 + textW("HEALTH SERVER ", 2), 13, 2, C_ACCENT, "MONITOR");
+    text(cv, 58, 13, 2, C_BRIGHT, "KAVRY");
+    text(cv, 58 + textW("KAVRY ", 2), 13, 2, C_ACCENT, "MONITOR");
 
     const char *hdr;
     uint16_t hc;
